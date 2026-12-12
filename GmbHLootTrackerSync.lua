@@ -10,7 +10,7 @@ local PREFIX_RAID = "GMBHRS"
 local PREFIX_GROUPS = "GMBHGP"
 local PRESENCE_PREFIX = "GMBHPR"
 -- Keep in sync with ## Version in ClassicGmbHQuartermaster.toc (Classic metadata API often returns nil).
-local ADDON_VERSION = "1.8.95"
+local ADDON_VERSION = "1.9.6"
 local SHARE_COOLDOWN = 20
 local APPLY_LINES_PER_FRAME = 4
 local PRESENCE_TTL = 900
@@ -750,7 +750,17 @@ local function presencePayload(cmd)
   return tostring(cmd or "HERE") .. "|" .. Sync.LocalVersion()
 end
 
+local function isBattlegroundOrArena()
+  -- AV/AB/WSG (and arenas): IsInRaid() is often true, but RAID addon
+  -- messages error with "You are not in a raid group".
+  local inInstance, instanceType = IsInInstance()
+  return inInstance and (instanceType == "pvp" or instanceType == "arena")
+end
+
 local function inRaidPresenceContext()
+  if isBattlegroundOrArena() then
+    return false
+  end
   if IsInRaid and IsInRaid() then
     return true
   end
@@ -983,6 +993,9 @@ end
 
 local function preferredDist(kind)
   if kind == "raid" then
+    if isBattlegroundOrArena() then
+      return "GUILD"
+    end
     if IsInRaid and IsInRaid() then
       return "RAID"
     end

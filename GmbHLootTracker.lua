@@ -113,7 +113,12 @@ local function defaultRaid()
     end
   end
 
-  local function byStart(a, b)
+  -- Later phase wins same-time ties (e.g. Naxx KT cleanup vs AQ40 both Sunday 20:00).
+  local phaseRank = { naxx = 3, aq40 = 2, bwl = 1 }
+  local function phaseOf(slug)
+    return phaseRank[slug] or 0
+  end
+  local function byStartAsc(a, b)
     if a.startAt ~= b.startAt then
       return a.startAt < b.startAt
     end
@@ -121,13 +126,32 @@ local function defaultRaid()
   end
 
   if #upcoming > 0 then
-    table.sort(upcoming, byStart)
+    table.sort(upcoming, function(a, b)
+      if a.startAt ~= b.startAt then
+        return a.startAt < b.startAt
+      end
+      if phaseOf(a.slug) ~= phaseOf(b.slug) then
+        return phaseOf(a.slug) > phaseOf(b.slug)
+      end
+      return a.slug < b.slug
+    end)
     return upcoming[1].slug
   end
 
   if #past > 0 then
-    table.sort(past, byStart)
-    return past[#past].slug
+    table.sort(past, byStartAsc)
+    local latest = past[#past]
+    local best = latest
+    for i = #past, 1, -1 do
+      local row = past[i]
+      if row.startAt ~= latest.startAt then
+        break
+      end
+      if phaseOf(row.slug) > phaseOf(best.slug) then
+        best = row
+      end
+    end
+    return best.slug
   end
 
   if data.raids.naxx and data.raids.naxx.has_sheet then
@@ -621,6 +645,289 @@ local function coloredText(hex, text)
   return tostring(text or "")
 end
 
+-- Officer item mouseover: top 3 "wishlist next" in a pixel-aligned table panel.
+-- (GameTooltip AddDoubleLine cannot align columns — proportional font + right-align.)
+local function tooltipPlayerName(raw)
+  local name = tostring(raw or "?")
+  name = name:match("^([^%-]+)") or name
+  return name
+end
+
+local WL_TIP_COLS = {
+  { key = "prio", label = "Prio", width = 36 },
+  { key = "lost", label = "Lost", width = 36 },
+  { key = "naxx", label = "Naxx", width = 40 },
+  { key = "aq", label = "AQ", width = 32 },
+  { key = "tot", label = "Tot", width = 36 },
+}
+local WL_TIP_ROW_H = 16
+local WL_TIP_LAST_H = 14
+local WL_TIP_PAD = 8
+
+local wlTipPanel
+
+local function ensureWishlistTipPanel()
+  if wlTipPanel then
+    return wlTipPanel
+  end
+  local f = CreateFrame(
+    "Frame",
+    "GmbHWishlistNextTip",
+    UIParent,
+    BackdropTemplateMixin and "BackdropTemplate" or nil
+  )
+  f:SetFrameStrata("TOOLTIP")
+  f:SetFrameLevel(GameTooltip and (GameTooltip:GetFrameLevel() + 5) or 100)
+  f:SetClampedToScreen(true)
+  f:Hide()
+  if f.SetBackdrop then
+    f:SetBackdrop({
+      bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+      edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+      tile = true,
+      tileSize = 16,
+      edgeSize = 16,
+      insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    f:SetBackdropColor(0.05, 0.05, 0.10, 0.95)
+    f:SetBackdropBorderColor(0.3, 0.3, 0.4, 1)
+  end
+  f.title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  f.title:SetPoint("TOPLEFT", f, "TOPLEFT", WL_TIP_PAD, -6)
+  f.title:SetTextColor(0.95, 0.88, 0.55)
+  f.title:SetText("Wishlist next")
+  f.headers = {}
+  local x = -WL_TIP_PAD
+  for i = #WL_TIP_COLS, 1, -1 do
+    local col = WL_TIP_COLS[i]
+    local fs = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    fs:SetPoint("TOPRIGHT", f, "TOPRIGHT", x, -6)
+    fs:SetWidth(col.width)
+    fs:SetJustifyH("RIGHT")
+    fs:SetTextColor(0.55, 0.62, 0.72)
+    fs:SetText(col.label)
+    f.headers[i] = fs
+    x = x - col.width
+  end
+  f.statsLeft = x
+  f.rows = {}
+  for r = 1, 3 do
+    local row = {}
+    row.name = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    row.name:SetJustifyH("LEFT")
+    row.name:SetWordWrap(false)
+    row.last = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    row.last:SetJustifyH("LEFT")
+    row.last:SetWordWrap(false)
+    row.last:SetTextColor(0.58, 0.64, 0.72)
+    row.date = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    row.date:SetJustifyH("RIGHT")
+    row.date:SetTextColor(0.55, 0.62, 0.72)
+    row.stats = {}
+    for c = 1, #WL_TIP_COLS do
+      local fs = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      fs:SetJustifyH("RIGHT")
+      fs:SetWidth(WL_TIP_COLS[c].width)
+      row.stats[c] = fs
+    end
+    f.rows[r] = row
+  end
+  wlTipPanel = f
+  return f
+end
+
+local function hideWishlistTipPanel()
+  if wlTipPanel then
+    wlTipPanel:Hide()
+    wlTipPanel.owner = nil
+    wlTipPanel.itemId = nil
+    wlTipPanel.pendingToken = nil
+  end
+end
+
+local function anchorWishlistTipPanel(tt)
+  local f = wlTipPanel
+  if not f or not tt then
+    return
+  end
+  local width = math.max(tt:GetWidth() or 0, 280)
+  if math.abs((f:GetWidth() or 0) - width) > 0.5 then
+    f:SetWidth(width)
+  end
+  f:SetParent(tt)
+  f:ClearAllPoints()
+  f:SetPoint("TOPLEFT", tt, "BOTTOMLEFT", 0, 2)
+  f:SetFrameStrata(tt:GetFrameStrata() or "TOOLTIP")
+  f:SetFrameLevel((tt:GetFrameLevel() or 0) + 5)
+end
+
+local function fillWishlistTipPanel(tt, rows, itemId)
+  local f = ensureWishlistTipPanel()
+  local same = f:IsShown() and f.owner == tt and f.itemId == itemId
+  f.owner = tt
+  f.itemId = itemId
+  anchorWishlistTipPanel(tt)
+
+  -- Same item already painted — only re-anchor/width (avoids flicker).
+  if same then
+    f:Show()
+    return
+  end
+
+  local n = math.min(3, #rows)
+  local y = -22
+  for r = 1, 3 do
+    local row = f.rows[r]
+    if r <= n then
+      local cand = rows[r]
+      local bare = tooltipPlayerName(cand.name)
+      row.name:ClearAllPoints()
+      row.name:SetPoint("TOPLEFT", f, "TOPLEFT", WL_TIP_PAD, y)
+      row.name:SetPoint("RIGHT", f, "RIGHT", f.statsLeft - 6, 0)
+      row.name:SetText(string.format("#%d %s", r, coloredText(cand.class_color, bare)))
+      row.name:Show()
+      local prio = "-"
+      if cand.priority ~= nil and tostring(cand.priority) ~= "" then
+        prio = tostring(cand.priority)
+      end
+      local vals = {
+        prio,
+        tostring(tonumber(cand.lost_rolls) or 0),
+        tostring(tonumber(cand.naxx_ids) or 0),
+        tostring(tonumber(cand.aq40_ids) or 0),
+        tostring(tonumber(cand.total_ids) or 0),
+      }
+      local sx = -WL_TIP_PAD
+      for c = #WL_TIP_COLS, 1, -1 do
+        local fs = row.stats[c]
+        fs:ClearAllPoints()
+        fs:SetPoint("TOPRIGHT", f, "TOPRIGHT", sx, y)
+        fs:SetText(vals[c])
+        fs:Show()
+        sx = sx - WL_TIP_COLS[c].width
+      end
+      y = y - WL_TIP_ROW_H
+      local lastName = cand.last_item
+      local lastDate = cand.last_date
+      if lastName and tostring(lastName) ~= "" then
+        row.last:ClearAllPoints()
+        row.last:SetPoint("TOPLEFT", f, "TOPLEFT", WL_TIP_PAD + 10, y)
+        row.last:SetPoint("RIGHT", f, "RIGHT", f.statsLeft - 6, 0)
+        row.last:SetText(tostring(lastName))
+        row.last:Show()
+        row.date:ClearAllPoints()
+        row.date:SetPoint("TOPRIGHT", f, "TOPRIGHT", -WL_TIP_PAD, y)
+        row.date:SetText(tostring(lastDate or ""))
+        row.date:Show()
+        y = y - WL_TIP_LAST_H
+      else
+        row.last:Hide()
+        row.last:SetText("")
+        row.date:Hide()
+        row.date:SetText("")
+      end
+    else
+      row.name:Hide()
+      row.last:Hide()
+      row.date:Hide()
+      for c = 1, #WL_TIP_COLS do
+        row.stats[c]:Hide()
+      end
+    end
+  end
+  f:SetHeight(math.max(36, -y + 8))
+  f:Show()
+end
+
+local function appendWishlistNextToTooltip(tt)
+  if not tt then
+    return
+  end
+  local Sync = GmbHLootTrackerSync
+  if not Sync or not Sync.CanUseWishlist or not Sync.CanUseWishlist() then
+    hideWishlistTipPanel()
+    return
+  end
+  if not Sync.HasWishlistData or not Sync.HasWishlistData() then
+    hideWishlistTipPanel()
+    return
+  end
+  local _, link = tt:GetItem()
+  if not link then
+    return
+  end
+  local itemId = tostring(link):match("item:(%d+)")
+  if not itemId then
+    hideWishlistTipPanel()
+    return
+  end
+  local rows = candidatesForItem(itemId)
+  if not rows or #rows == 0 then
+    hideWishlistTipPanel()
+    return
+  end
+
+  local f = ensureWishlistTipPanel()
+  -- Keep panel visible across tooltip refreshes of the same item.
+  if f:IsShown() and f.owner == tt and f.itemId == itemId then
+    anchorWishlistTipPanel(tt)
+    return
+  end
+
+  -- Debounce: OnTooltipSetItem can fire many times while the tip builds.
+  f.pendingToken = (f.pendingToken or 0) + 1
+  local token = f.pendingToken
+  local function apply()
+    if not tt:IsShown() then
+      return
+    end
+    if not wlTipPanel or wlTipPanel.pendingToken ~= token then
+      return
+    end
+    local _, link2 = tt:GetItem()
+    local id2 = link2 and tostring(link2):match("item:(%d+)")
+    if id2 ~= itemId then
+      return
+    end
+    fillWishlistTipPanel(tt, rows, itemId)
+  end
+  if C_Timer and C_Timer.After then
+    C_Timer.After(0.05, apply)
+  else
+    apply()
+  end
+end
+
+local wishlistTooltipHooked = false
+
+local function hookWishlistItemTooltips()
+  if wishlistTooltipHooked then
+    return
+  end
+  wishlistTooltipHooked = true
+  local function onHide(tt)
+    if wlTipPanel and wlTipPanel.owner == tt then
+      hideWishlistTipPanel()
+    end
+  end
+  local function onSetItem(tt)
+    appendWishlistNextToTooltip(tt)
+  end
+  local function hookTip(tt)
+    if not tt or not tt.HookScript then
+      return
+    end
+    tt:HookScript("OnTooltipSetItem", onSetItem)
+    -- Only hide when the tooltip itself closes — not on OnTooltipCleared
+    -- (cleared fires on every refresh and caused flicker).
+    pcall(function()
+      tt:HookScript("OnHide", onHide)
+    end)
+  end
+  hookTip(GameTooltip)
+  hookTip(ItemRefTooltip)
+end
+
 local CLASS_HEX = {
   warrior = "C79C6E",
   paladin = "F58CBA",
@@ -958,8 +1265,18 @@ function UI:EmptyHint()
 end
 
 local ADDON_CHECK = "|TInterface\\RaidFrame\\ReadyCheck-Ready:11:11:0:0|t "
+local MISSING_MARK = "|cffcc6666·|r "
+
+local function isBattlegroundOrArena()
+  local inInstance, instanceType = IsInInstance()
+  return inInstance and (instanceType == "pvp" or instanceType == "arena")
+end
 
 local function inRaidForChecks()
+  -- BGs look like raids but are not raid-sheet / presence context.
+  if isBattlegroundOrArena() then
+    return false
+  end
   if IsInRaid and IsInRaid() then
     return true
   end
@@ -967,22 +1284,49 @@ local function inRaidForChecks()
   return inInstance and instanceType == "raid"
 end
 
-local function formatRaidPlayer(p)
+local function liveRaidBareSet()
+  local set = {}
+  if not GetNumGroupMembers or not GetRaidRosterInfo then
+    return set
+  end
+  if not (IsInRaid and IsInRaid()) and not (IsInGroup and IsInGroup()) then
+    return set
+  end
+  local n = GetNumGroupMembers() or 0
+  for i = 1, n do
+    local name = GetRaidRosterInfo(i)
+    if name then
+      local bare = string.lower(tostring(name):match("^([^%-]+)") or name)
+      set[bare] = true
+    end
+  end
+  return set
+end
+
+local function formatRaidPlayer(p, rosterSet)
   if not p or not p.name then
     return "|cff555555—|r"
   end
   local rawName = tostring(p.name)
+  local short = rawName:match("^([^%-]+)") or rawName
+  local bare = string.lower(short)
   local name = coloredText(playerColorHex(p), rawName)
   local me = UnitName and UnitName("player")
   if me then
-    local a = string.lower(rawName:match("^([^%-]+)") or rawName)
     local b = string.lower(tostring(me):match("^([^%-]+)") or tostring(me))
-    if a == b then
+    if bare == b then
       name = name .. " |cff66cc66(you)|r"
     end
   end
-  -- Addon checkmarks only while actually in a raid.
-  if inRaidForChecks()
+  local inLiveRaid = inRaidForChecks()
+  local present = not rosterSet or rosterSet[bare]
+  if inLiveRaid and rosterSet and not present then
+    -- On the sheet but not in this raid yet.
+    return MISSING_MARK .. "|cff888888" .. short .. "|r"
+  end
+  -- Addon checkmarks only while actually in a raid (and present).
+  if inLiveRaid
+    and present
     and GmbHLootTrackerSync
     and GmbHLootTrackerSync.HasAddon
     and GmbHLootTrackerSync.HasAddon(p.name)
@@ -2832,6 +3176,9 @@ function UI:ClearRaidScroll()
   if self.benchLabel then
     self.benchLabel:Hide()
   end
+  if self.missingLabel then
+    self.missingLabel:Hide()
+  end
   if self.cthunArena then
     self.cthunArena:Hide()
     for _, chip in ipairs(self.cthunArena.chips or {}) do
@@ -3087,6 +3434,9 @@ function UI:RenderRaidSheet()
 end
 
 local function canEditRaidGroups()
+  if isBattlegroundOrArena() then
+    return false, "Raid sort is disabled in battlegrounds."
+  end
   if not IsInRaid or not IsInRaid() then
     return false, "Join a raid first."
   end
@@ -3162,6 +3512,10 @@ local function buildMrtStyleGroupList(raid)
   return list
 end
 
+-- Blizzard rate-limits raid subgroup moves. One action + delay avoids the
+-- "too many group actions in a short period of time" spam.
+local RAID_SORT_GAP = 0.35
+
 function UI:StopRaidSort(msg)
   if self._raidSortFrame then
     self._raidSortFrame:UnregisterEvent("GROUP_ROSTER_UPDATE")
@@ -3174,6 +3528,8 @@ function UI:StopRaidSort(msg)
   self._raidSortLocked = nil
   self._raidSortGroupsReady = false
   self._raidSortGroupWithRL = 0
+  self._raidSortAt = nil
+  self._raidSortPending = false
   if self.sortRaidBtn then
     self.sortRaidBtn:Enable()
     self.sortRaidBtn:SetText("Sort raid")
@@ -3183,9 +3539,42 @@ function UI:StopRaidSort(msg)
   end
 end
 
--- MRT RaidGroups:ApplyGroups + ProcessRoster (KeepPosInGroup on).
--- 1) Move players into the correct subgroups (SetRaidSubgroup / SwapRaidSubgroup).
--- 2) Fix seat order inside each group via a 3-way swap bridge.
+function UI:_RaidSortSchedule(delay)
+  if not self._raidSortBusy then
+    return
+  end
+  delay = tonumber(delay) or RAID_SORT_GAP
+  local at = GetTime() + delay
+  if self._raidSortAt and self._raidSortAt > at then
+    -- Already waiting longer; keep it.
+  else
+    self._raidSortAt = at
+  end
+  self._raidSortPending = true
+  if not self._raidSortFrame then
+    self._raidSortFrame = CreateFrame("Frame")
+  end
+  self._raidSortFrame:SetScript("OnUpdate", function(frame)
+    if not UI._raidSortBusy then
+      frame:SetScript("OnUpdate", nil)
+      return
+    end
+    if not UI._raidSortPending then
+      frame:SetScript("OnUpdate", nil)
+      return
+    end
+    if GetTime() < (UI._raidSortAt or 0) then
+      return
+    end
+    UI._raidSortPending = false
+    frame:SetScript("OnUpdate", nil)
+    UI:_RaidSortProcess()
+  end)
+end
+
+-- Move players into the correct G1–G8 subgroups only (one Blizzard action per
+-- tick). Seat order inside a group is skipped — 3-way bridge swaps burn the
+-- rate limit for little fight value.
 function UI:SortRaidFromSheet()
   if self._raidSortBusy then
     printMsg("Raid sort already running…")
@@ -3213,31 +3602,14 @@ function UI:SortRaidFromSheet()
   end
 
   local list = buildMrtStyleGroupList(raid)
-  local rlName, _, rlGroup = GetRaidRosterInfo(1)
   local needGroup = {}
-  local needPosInGroup = {}
-  local isRLfound = false
   local listed = 0
 
   for i = 1, 8 do
-    local pos = 1
     for j = 1, 5 do
       local name = list[(i - 1) * 5 + j]
-      if name and rlName and barePlayerName(name) == barePlayerName(rlName) then
+      if name then
         needGroup[name] = i
-        needPosInGroup[name] = pos
-        pos = pos + 1
-        isRLfound = true
-        listed = listed + 1
-        break
-      end
-    end
-    for j = 1, 5 do
-      local name = list[(i - 1) * 5 + j]
-      if name and (not rlName or barePlayerName(name) ~= barePlayerName(rlName)) then
-        needGroup[name] = i
-        needPosInGroup[name] = pos
-        pos = pos + 1
         listed = listed + 1
       end
     end
@@ -3250,19 +3622,21 @@ function UI:SortRaidFromSheet()
 
   self._raidSortBusy = true
   self._raidSortNeedGroup = needGroup
-  self._raidSortNeedPos = needPosInGroup
-  self._raidSortLocked = {}
+  self._raidSortNeedPos = nil
+  self._raidSortLocked = nil
   self._raidSortGroupsReady = false
-  self._raidSortGroupWithRL = isRLfound and 0 or (rlGroup or 0)
+  self._raidSortGroupWithRL = 0
   self._raidSortMoved = 0
   self._raidSortPasses = 0
+  self._raidSortPending = false
+  self._raidSortAt = nil
 
   if self.sortRaidBtn then
     self.sortRaidBtn:Disable()
     self.sortRaidBtn:SetText("Sorting…")
   end
   printMsg(string.format(
-    "Sorting raid to sheet groups (MRT-style, %d players, keep seat order)…",
+    "Sorting raid to sheet groups (%d players, throttled)…",
     listed
   ))
 
@@ -3272,10 +3646,10 @@ function UI:SortRaidFromSheet()
   self._raidSortFrame:RegisterEvent("GROUP_ROSTER_UPDATE")
   self._raidSortFrame:SetScript("OnEvent", function(_, event)
     if event == "GROUP_ROSTER_UPDATE" and UI._raidSortBusy then
-      UI:_RaidSortProcess()
+      -- Coalesce burst roster events; never dump more actions immediately.
+      UI:_RaidSortSchedule(RAID_SORT_GAP)
     end
   end)
-  -- Kick immediately; further steps wait for roster events (like MRT).
   self:_RaidSortProcess()
 end
 
@@ -3295,20 +3669,17 @@ function UI:_RaidSortProcess()
   end
 
   local needGroup = self._raidSortNeedGroup
-  local needPosInGroup = self._raidSortNeedPos
-  local lockedUnit = self._raidSortLocked
   if not needGroup then
     return
   end
 
   self._raidSortPasses = (self._raidSortPasses or 0) + 1
-  if self._raidSortPasses > 200 then
-    self:StopRaidSort("Raid sort stopped (too many passes — try again).")
+  if self._raidSortPasses > 120 then
+    self:StopRaidSort("Raid sort stopped (too many passes — try again in a moment).")
     return
   end
 
   local currentGroup = {}
-  local currentPos = {}
   local nameToID = {}
   local groupSize = { 0, 0, 0, 0, 0, 0, 0, 0 }
 
@@ -3331,7 +3702,6 @@ function UI:_RaidSortProcess()
     return rosterName
   end
 
-  -- Mirror MRT ProcessRoster roster scan (subgroup size = seat index in group).
   local n = GetNumGroupMembers and GetNumGroupMembers() or 0
   for i = 1, n do
     local name, _, subgroup = GetRaidRosterInfo(i)
@@ -3340,120 +3710,59 @@ function UI:_RaidSortProcess()
       currentGroup[key] = subgroup
       nameToID[key] = i
       groupSize[subgroup] = groupSize[subgroup] + 1
-      currentPos[key] = groupSize[subgroup]
     end
   end
 
-  if not self._raidSortGroupsReady then
-    local waitForGroup = false
+  -- Prefer free SetRaidSubgroup into a group with space (one action).
+  for unit, group in pairs(needGroup) do
+    local cur = currentGroup[unit]
+    if cur and cur ~= group and (groupSize[group] or 0) < 5 then
+      local id = nameToID[unit]
+      if id then
+        SetRaidSubgroup(id, group)
+        self._raidSortMoved = (self._raidSortMoved or 0) + 1
+        self:_RaidSortSchedule(RAID_SORT_GAP)
+        return
+      end
+    end
+  end
+
+  -- Target group full: one SwapRaidSubgroup with someone who does not belong there.
+  if SwapRaidSubgroup then
     for unit, group in pairs(needGroup) do
       local cur = currentGroup[unit]
       if cur and cur ~= group then
-        if (groupSize[group] or 0) < 5 then
-          local id = nameToID[unit]
-          if id then
-            SetRaidSubgroup(id, group)
-            groupSize[cur] = (groupSize[cur] or 0) - 1
-            groupSize[group] = (groupSize[group] or 0) + 1
-            self._raidSortMoved = (self._raidSortMoved or 0) + 1
-            waitForGroup = true
+        local unitToSwap = nil
+        for unit2, group2 in pairs(currentGroup) do
+          if group2 == group and needGroup[unit2] ~= group2 then
+            unitToSwap = unit2
+            break
           end
+        end
+        if unitToSwap and nameToID[unit] and nameToID[unitToSwap] then
+          SwapRaidSubgroup(nameToID[unit], nameToID[unitToSwap])
+          self._raidSortMoved = (self._raidSortMoved or 0) + 1
+          self:_RaidSortSchedule(RAID_SORT_GAP)
+          return
         end
       end
     end
-    if waitForGroup then
-      return
-    end
-
-    local setToSwap = {}
-    local waitForSwap = false
-    if SwapRaidSubgroup then
-      for unit, group in pairs(needGroup) do
-        if not setToSwap[unit] and currentGroup[unit] and currentGroup[unit] ~= group then
-          local unitToSwap = nil
-          for unit2, group2 in pairs(currentGroup) do
-            if not setToSwap[unit2] and group2 == group and needGroup[unit2] ~= group2 then
-              unitToSwap = unit2
-              break
-            end
-          end
-          if unitToSwap and nameToID[unit] and nameToID[unitToSwap] then
-            SwapRaidSubgroup(nameToID[unit], nameToID[unitToSwap])
-            self._raidSortMoved = (self._raidSortMoved or 0) + 1
-            waitForSwap = true
-            setToSwap[unit] = true
-            setToSwap[unitToSwap] = true
-          end
-        end
-      end
-    end
-    if waitForSwap then
-      return
-    end
-
-    self._raidSortGroupsReady = true
   end
 
-  -- Phase 2: seat order inside groups (MRT KeepPosInGroup / 3-way bridge swap).
-  do
-    local setToSwap = {}
-    local waitForSwap = false
-    local groupWithRL = self._raidSortGroupWithRL or 0
-    if SwapRaidSubgroup then
-      for unit, pos in pairs(needPosInGroup or {}) do
-        local wantPos = pos
-        if currentGroup[unit] == groupWithRL then
-          wantPos = pos + 1
-        end
-        if not lockedUnit[unit]
-          and currentPos[unit]
-          and currentPos[unit] ~= wantPos
-          and nameToID[unit]
-          and nameToID[unit] ~= 1
-          and not setToSwap[unit]
-        then
-          local unitToSwapBridge = nil
-          for unit2, group2 in pairs(currentGroup) do
-            if group2 ~= currentGroup[unit]
-              and nameToID[unit2]
-              and nameToID[unit2] ~= 1
-              and not setToSwap[unit2]
-            then
-              unitToSwapBridge = unit2
-              break
-            end
-          end
-
-          local unitToSwap = nil
-          for unit2, pos2 in pairs(currentPos) do
-            if currentGroup[unit2] == currentGroup[unit]
-              and pos2 == wantPos
-              and nameToID[unit2]
-              and nameToID[unit2] ~= 1
-              and not setToSwap[unit2]
-            then
-              unitToSwap = unit2
-              break
-            end
-          end
-
-          if unitToSwap and unitToSwapBridge then
-            lockedUnit[unit] = true
-            SwapRaidSubgroup(nameToID[unit], nameToID[unitToSwapBridge])
-            SwapRaidSubgroup(nameToID[unitToSwapBridge], nameToID[unitToSwap])
-            SwapRaidSubgroup(nameToID[unit], nameToID[unitToSwapBridge])
-            self._raidSortMoved = (self._raidSortMoved or 0) + 1
-            waitForSwap = true
-            setToSwap[unit] = true
-            setToSwap[unitToSwap] = true
-            setToSwap[unitToSwapBridge] = true
-          end
-        end
-      end
+  -- Anyone still wrong with no free swap partner?
+  local stuck = 0
+  for unit, group in pairs(needGroup) do
+    local cur = currentGroup[unit]
+    if cur and cur ~= group then
+      stuck = stuck + 1
     end
-    if waitForSwap then
-      return
-    end
+  end
+  if stuck > 0 then
+    self:StopRaidSort(string.format(
+      "Raid sort paused — %d still wrong (groups full / no swap partner). Fix manually or retry.",
+      stuck
+    ))
+    return
   end
 
   self:StopRaidSort(string.format(
@@ -3475,7 +3784,15 @@ function UI:RenderRaidGroupsView(raid)
     self.sortRaidBtn:Show()
     sortTop = sortTop - 28
   end
+
+  local rosterSet = nil
+  if inRaidForChecks() then
+    rosterSet = liveRaidBareSet()
+  end
+
   local groups = raid.groups or {}
+  local missing = {}
+  local seenMissing = {}
   local y = sortTop
   for i = 1, 8 do
     local box = self.raidGroups[i]
@@ -3493,12 +3810,73 @@ function UI:RenderRaidGroupsView(raid)
     )
     box.title:SetText("G" .. i)
     for s = 1, 5 do
-      box.seats[s]:SetText(formatRaidPlayer(seats[s]))
+      local seat = seats[s]
+      box.seats[s]:SetText(formatRaidPlayer(seat, rosterSet))
       box.seats[s]:SetTextColor(1, 1, 1)
+      if rosterSet and type(seat) == "table" and seat.name then
+        local bare = string.lower(tostring(seat.name):match("^([^%-]+)") or seat.name)
+        if bare ~= "" and not rosterSet[bare] and not seenMissing[bare] then
+          seenMissing[bare] = true
+          table.insert(missing, {
+            bare = bare,
+            label = coloredText(playerColorHex(seat), tostring(seat.name):match("^([^%-]+)") or seat.name),
+            gi = i,
+          })
+        end
+      end
     end
     box:Show()
     y = math.min(y, sortTop - (row + 1) * (GROUP_H + GAP))
   end
+
+  table.sort(missing, function(a, b)
+    if a.gi ~= b.gi then
+      return a.gi < b.gi
+    end
+    return a.bare < b.bare
+  end)
+
+  if not self.missingLabel then
+    local fs = self.raidScrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    fs:SetFont(fs:GetFont(), 11)
+    fs:SetJustifyH("LEFT")
+    fs:SetJustifyV("TOP")
+    if fs.SetWordWrap then
+      fs:SetWordWrap(true)
+    end
+    if fs.SetNonSpaceWrap then
+      fs:SetNonSpaceWrap(true)
+    end
+    if fs.SetMaxLines then
+      fs:SetMaxLines(6)
+    end
+    self.missingLabel = fs
+  end
+
+  self.missingLabel:ClearAllPoints()
+  self.missingLabel:SetPoint("TOPLEFT", self.raidScrollChild, "TOPLEFT", 4, y - 6)
+  self.missingLabel:SetPoint("RIGHT", self.raidScrollChild, "RIGHT", -4, 0)
+  if not rosterSet then
+    self.missingLabel:SetText("|cff888888Join the raid to see who’s missing from the sheet.|r")
+    self.missingLabel:SetTextColor(0.75, 0.80, 0.88)
+  elseif #missing == 0 then
+    self.missingLabel:SetText("|cff66cc66Missing from raid: none — sheet roster is here.|r")
+    self.missingLabel:SetTextColor(0.75, 0.90, 0.75)
+  else
+    local parts = {}
+    for _, row in ipairs(missing) do
+      table.insert(parts, "G" .. row.gi .. " " .. row.label)
+    end
+    self.missingLabel:SetText(
+      "|cffcc6666Missing from raid (" .. tostring(#missing) .. "):|r "
+        .. table.concat(parts, "  ·  ")
+        .. "\n|cff888888· grey = not in raid yet   ✓ = Quartermaster addon|r"
+    )
+    self.missingLabel:SetTextColor(0.92, 0.88, 0.82)
+  end
+  self.missingLabel:Show()
+  local missH = self.missingLabel:GetStringHeight() or 28
+  y = y - 10 - missH
 
   self.benchLabel:ClearAllPoints()
   self.benchLabel:SetPoint("TOPLEFT", self.raidScrollChild, "TOPLEFT", 4, y - 4)
@@ -3509,13 +3887,13 @@ function UI:RenderRaidGroupsView(raid)
   else
     local names = {}
     for _, p in ipairs(bench) do
-      table.insert(names, formatRaidPlayer(p))
+      table.insert(names, formatRaidPlayer(p, rosterSet))
     end
     self.benchLabel:SetText("Bench: " .. table.concat(names, "  "))
   end
   self.benchLabel:SetTextColor(1, 1, 1)
   self.benchLabel:Show()
-  self.raidScrollChild:SetHeight(math.max(280, -y + 60))
+  self.raidScrollChild:SetHeight(math.max(280, -y + 80))
 end
 
 function UI:OnPeerPresence()
@@ -4884,10 +5262,24 @@ boot:RegisterEvent("ZONE_CHANGED_INDOORS")
 boot:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 boot:RegisterEvent("PLAYER_ENTERING_WORLD")
 boot:RegisterEvent("PLAYER_TARGET_CHANGED")
+boot:RegisterEvent("GROUP_ROSTER_UPDATE")
 boot:SetScript("OnEvent", function(_, event, arg1)
   if event == "GET_ITEM_INFO_RECEIVED" then
     if UI.frame and UI.frame:IsShown() and UI.selectedItemId then
       UI:RenderCandidates()
+    end
+    return
+  end
+  if event == "GROUP_ROSTER_UPDATE" then
+    -- Refresh missing-from-raid hint while Groups tab is open (skip during sort / BGs).
+    if UI._raidSortBusy or isBattlegroundOrArena() then
+      return
+    end
+    if UI.frame and UI.frame:IsShown()
+      and (not UI.mainTab or UI.mainTab == "raid")
+      and (UI.raidView or "groups") == "groups"
+    then
+      UI:RenderRaidSheet()
     end
     return
   end
@@ -4940,6 +5332,7 @@ boot:SetScript("OnEvent", function(_, event, arg1)
     GmbHLootTrackerSync.Register()
   end
   hookShiftClickItemLinks()
+  hookWishlistItemTooltips()
   UI:Create()
   UI:EnsureMinimapButton()
   UI:RefreshAssignHud()
