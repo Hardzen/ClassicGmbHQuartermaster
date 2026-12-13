@@ -1337,6 +1337,16 @@ local function renderRazuvious(ctx, section)
     ctx:addGrid({ "Mob", "Mark", "Tank / Disarm", "" }, tw, { header = true, height = 16 })
     ctx:addGrid(
       {
+        "Disarm",
+        "-",
+        slotText(slotById(section, "raz_disarm1")),
+        slotText(slotById(section, "raz_disarm2")),
+      },
+      tw,
+      { height = 17 }
+    )
+    ctx:addGrid(
+      {
         "Captain",
         markIcon("skull"),
         slotText(slotById(section, "raz_trash_skull")),
@@ -1351,16 +1361,6 @@ local function renderRazuvious(ctx, section)
         markIcon("cross"),
         slotText(slotById(section, "raz_trash_cross")),
         "",
-      },
-      tw,
-      { height = 17 }
-    )
-    ctx:addGrid(
-      {
-        "Disarm",
-        "-",
-        slotText(slotById(section, "raz_disarm1")),
-        slotText(slotById(section, "raz_disarm2")),
       },
       tw,
       { height = 17 }
