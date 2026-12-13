@@ -1330,6 +1330,36 @@ end
 
 local function renderRazuvious(ctx, section)
   ctx:title(section.label or "Instructor Razuvious")
+  local trash = boardById(section, "raz_trash")
+  if trash then
+    ctx:subhead("Trash before Instructor Razuvious")
+    local tw = { 90, 40, 110, 90, 40, 110 }
+    ctx:addGrid(
+      {
+        "Captain",
+        markIcon("skull"),
+        slotText(slotById(section, "raz_trash_skull")),
+        "Captain",
+        markIcon("cross"),
+        slotText(slotById(section, "raz_trash_cross")),
+      },
+      tw,
+      { height = 17 }
+    )
+    local dw = { 90, 110, 110, 200 }
+    local trashNote = slotById(section, "raz_trash_note")
+    ctx:addGrid(
+      {
+        "Disarm",
+        slotText(slotById(section, "raz_disarm1")),
+        slotText(slotById(section, "raz_disarm2")),
+        (trashNote and trashNote.fixed) or "Warriors DISARM Deathknight Captains",
+      },
+      dw,
+      { height = 17 }
+    )
+    ctx:gap(6)
+  end
   local lip = boardById(section, "raz_lip")
   if lip then
     ctx:subhead("LIP AoE Taunt")
