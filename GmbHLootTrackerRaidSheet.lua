@@ -1333,31 +1333,40 @@ local function renderRazuvious(ctx, section)
   local trash = boardById(section, "raz_trash")
   if trash then
     ctx:subhead("Trash before Instructor Razuvious")
-    local tw = { 90, 40, 110, 90, 40, 110 }
+    local tw = { 90, 40, 120, 120 }
+    ctx:addGrid({ "Mob", "Mark", "Tank / Disarm", "" }, tw, { header = true, height = 16 })
     ctx:addGrid(
       {
         "Captain",
         markIcon("skull"),
         slotText(slotById(section, "raz_trash_skull")),
-        "Captain",
-        markIcon("cross"),
-        slotText(slotById(section, "raz_trash_cross")),
+        "",
       },
       tw,
       { height = 17 }
     )
-    local dw = { 90, 110, 110, 200 }
-    local trashNote = slotById(section, "raz_trash_note")
+    ctx:addGrid(
+      {
+        "Captain",
+        markIcon("cross"),
+        slotText(slotById(section, "raz_trash_cross")),
+        "",
+      },
+      tw,
+      { height = 17 }
+    )
     ctx:addGrid(
       {
         "Disarm",
+        "-",
         slotText(slotById(section, "raz_disarm1")),
         slotText(slotById(section, "raz_disarm2")),
-        (trashNote and trashNote.fixed) or "Warriors DISARM Deathknight Captains",
       },
-      dw,
+      tw,
       { height = 17 }
     )
+    local trashNote = slotById(section, "raz_trash_note")
+    ctx:note((trashNote and trashNote.fixed) or "Warriors DISARM Deathknight Captains")
     ctx:gap(6)
   end
   local lip = boardById(section, "raz_lip")
