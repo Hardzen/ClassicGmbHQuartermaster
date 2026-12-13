@@ -1334,23 +1334,13 @@ local function renderRazuvious(ctx, section)
   if trash then
     ctx:subhead("Trash before Instructor Razuvious")
     local tw = { 90, 40, 120, 120 }
-    ctx:addGrid({ "Mob", "Mark", "Tank / Disarm", "" }, tw, { header = true, height = 16 })
-    ctx:addGrid(
-      {
-        "Disarm",
-        "-",
-        slotText(slotById(section, "raz_disarm1")),
-        slotText(slotById(section, "raz_disarm2")),
-      },
-      tw,
-      { height = 17 }
-    )
+    ctx:addGrid({ "Mob", "Mark", "Tank", "Disarm" }, tw, { header = true, height = 16 })
     ctx:addGrid(
       {
         "Captain",
         markIcon("skull"),
         slotText(slotById(section, "raz_trash_skull")),
-        "",
+        slotText(slotById(section, "raz_disarm1")),
       },
       tw,
       { height = 17 }
@@ -1360,7 +1350,7 @@ local function renderRazuvious(ctx, section)
         "Captain",
         markIcon("cross"),
         slotText(slotById(section, "raz_trash_cross")),
-        "",
+        slotText(slotById(section, "raz_disarm2")),
       },
       tw,
       { height = 17 }
